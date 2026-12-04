@@ -24,7 +24,7 @@ Signed-off-by: Kamil Bienkiewicz <perceivalpercy@gmail.com>
 ---
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
-@@ -895,8 +895,8 @@
+@@ -895,8 +895,8 @@ static void ppe_offload_flow_tbl_full(st
  }
  
  static u64 ppe_offload_counter_delta(u64 now, u64 prev, u64 mask);
@@ -35,7 +35,7 @@ Signed-off-by: Kamil Bienkiewicz <perceivalpercy@gmail.com>
  
  /* Whether a flow the flowtable re-offers (flow_offload_refresh(), about
   * once a second for as long as its packets cross the software path) has
-@@ -1490,7 +1490,11 @@
+@@ -1490,7 +1490,11 @@ static int ppe_offload_flow_replace(stru
  		else
  			pr_info_ratelimited("ppe_offload: flow entry %u re-armed: no hardware hits across refreshes\n",
  					    entry->flow_index);
@@ -48,7 +48,7 @@ Signed-off-by: Kamil Bienkiewicz <perceivalpercy@gmail.com>
  	}
  
  	/* Public IP entry for the translated (post-SNAT) source address.
-@@ -1853,13 +1857,33 @@
+@@ -1853,13 +1857,33 @@ struct ppe_offload_fdb_move {
  	u8 addr[ETH_ALEN];
  };
  
@@ -86,7 +86,7 @@ Signed-off-by: Kamil Bienkiewicz <perceivalpercy@gmail.com>
  	rhashtable_remove_fast(&priv->flow_table, &entry->node, ppe_offload_flow_ht_params);
  	if (entry->dsa_fixed) {
  		spin_lock_bh(&priv->dsa_fixed_lock);
-@@ -1872,6 +1896,8 @@
+@@ -1872,6 +1896,8 @@ static void ppe_offload_flow_forget(stru
  	if (entry->pub_ip_valid)
  		ppe_pub_ip_pool_deref(priv->ppe_dev, &priv->pub_ip_pool, entry->pub_ip_index);
  	kfree(entry);
@@ -95,7 +95,7 @@ Signed-off-by: Kamil Bienkiewicz <perceivalpercy@gmail.com>
  }
  
  /* Re-point one fixed-port flow at @dp. Called under priv->lock.
-@@ -2030,8 +2056,10 @@
+@@ -2030,8 +2056,10 @@ static void ppe_offload_fdb_move_work(st
  			entry->move_count = 0;
  		}
  		if (++entry->move_count > PPE_OFFLOAD_FDB_FLAP_MAX) {
