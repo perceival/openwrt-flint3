@@ -119,7 +119,8 @@ To select it on the unit until the next reboot:
 ```sh
 wifi down
 echo -n /lib/firmware/ath12k-test > /sys/module/firmware_class/parameters/path
-rmmod ath12k_wifi7 ath12k
+rmmod ath12k_wifi7
+rmmod ath12k
 modprobe ath12k && modprobe ath12k_wifi7
 sleep 30; wifi up
 ```
@@ -129,6 +130,9 @@ shows no board-data or firmware errors), and compare `iw dev <2.4 GHz interface>
 (txpower) and 2.4 GHz throughput with the normal file. The selection does not
 survive a reboot: if Wi-Fi does not come back, just reboot and the normal board
 file is used again. `rm -r /lib/firmware/ath12k-test` removes the test copy.
+OpenWrt's `rmmod` removes one module per call, hence the two lines. Reloading
+the driver also renames the radio (`phy0` becomes `phy1`, and so on) until the
+next reboot, so a script that names `phy0` won't find it.
 Please report the result in the issue tracker.
 
 ## Building
