@@ -18,7 +18,7 @@ Signed-off-by: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
 ---
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
-@@ -898,6 +898,19 @@
+@@ -898,6 +898,19 @@ static u64 ppe_offload_counter_delta(u64
  static int ppe_offload_flow_forget(struct ppe_offload_priv *priv,
  				   struct ppe_offload_flow_entry *entry);
  
@@ -38,7 +38,7 @@ Signed-off-by: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
  /* Whether a flow the flowtable re-offers (flow_offload_refresh(), about
   * once a second for as long as its packets cross the software path) has
   * stopped matching in hardware. Called under priv->lock.
-@@ -1644,9 +1657,13 @@
+@@ -1644,9 +1657,13 @@ static int ppe_offload_flow_replace(stru
  	if (ipv6 && (flow_index & 1)) {
  		pr_warn_once("ppe_offload: ipv6 flow landed at odd index %u: not in slot units, ipv6 stays in software\n",
  			     flow_index);
@@ -53,7 +53,7 @@ Signed-off-by: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
  		goto deref_host;
  	}
  
-@@ -1715,7 +1732,11 @@
+@@ -1715,7 +1732,11 @@ static int ppe_offload_flow_replace(stru
  free_entry:
  	kfree(entry);
  del_flow:
@@ -66,7 +66,7 @@ Signed-off-by: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
  deref_host:
  	ppe_host_pool_deref(priv->ppe_dev, &priv->host_pool, host_index);
  deref_nexthop:
-@@ -1781,13 +1802,17 @@
+@@ -1781,13 +1802,17 @@ static int ppe_offload_flow_destroy(stru
  	 * overwrote its slot.
  	 */
  	ppe_offload_flow_disown(priv, entry);

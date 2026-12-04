@@ -12,7 +12,7 @@ Signed-off-by: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
 ---
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
-@@ -1795,6 +1795,49 @@
+@@ -1795,6 +1795,49 @@ static int ppe_offload_flow_destroy(stru
  	return 0;
  }
  
@@ -62,7 +62,7 @@ Signed-off-by: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
  #if IS_ENABLED(CONFIG_NET_DSA) && IS_ENABLED(CONFIG_NET_SWITCHDEV)
  /* Following bridge FDB moves for flows that name a switch port outright.
   *
-@@ -1857,49 +1900,6 @@
+@@ -1857,49 +1900,6 @@ struct ppe_offload_fdb_move {
  	u8 addr[ETH_ALEN];
  };
  
