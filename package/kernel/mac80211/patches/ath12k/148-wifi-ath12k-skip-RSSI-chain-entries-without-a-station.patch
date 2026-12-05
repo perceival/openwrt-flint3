@@ -1,0 +1,88 @@
+From: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:30:00 +0900
+Subject: [PATCH] wifi: ath12k: skip RSSI chain entries without a station
+
+ath12k_mac_op_sta_statistics() requests WMI_REQUEST_RSSI_PER_CHAIN_STAT
+for a station interface with vdev_id 0, and firmware answers with one
+entry for every vdev of the pdev. ath12k_wmi_tlv_rssi_chain_parse() looks
+up a link station at each vdev's BSSID and returns -EPROTO when there is
+none, which is always the case for an AP vdev. That aborts the whole
+event: the station's own entry is never stored, stats_id is never set,
+and the caller waits out the full 3 second fw_stats_done timeout:
+
+  ath12k_wifi7_ahb c000000.wifi: not found link sta with bssid ... for rssi chain
+  ath12k_wifi7_ahb c000000.wifi: failed to pull fw stats: -71
+  ath12k_wifi7_ahb c000000.wifi: time out while waiting for fw stats done
+
+So whenever a station interface shares a radio with an AP (a repeater or
+a Wi-Fi uplink next to the AP), every nl80211 station query on it takes
+over 3 s: iw station dump and link, iwinfo, and LuCI's status pages.
+
+Skip entries without a vif or a link station, as the vdev stats parser
+in ath12k and the RSSI chain parser in ath11k already do, and mark the
+event as an RSSI chain reply up front so the waiter is completed even
+when no entry matches.
+
+Tested on a GL-BE9300 (IPQ5332) with a station interface on the 2.4 GHz
+radio next to its AP and an AP MLD link: firmware reported vdevs 0 and 1
+(the APs) and 2 (the station). iw dev <sta> station dump went from
+3.06 s to 0.02 s, with no fw stats warnings.
+
+Signed-off-by: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
+---
+ drivers/net/wireless/ath/ath12k/wmi.c |   21 +++++++++++++--------
+ 1 file changed, 13 insertions(+), 8 deletions(-)
+
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -8528,6 +8528,7 @@ static int ath12k_wmi_tlv_rssi_chain_par
+ 		return -EINVAL;
+ 
+ 	stats->pdev_id = le32_to_cpu(ev->pdev_id);
++	stats->stats_id = WMI_REQUEST_RSSI_PER_CHAIN_STAT;
+ 	vdev_id = le32_to_cpu(stats_rssi->vdev_id);
+ 	guard(rcu)();
+ 	ar = ath12k_mac_get_ar_by_pdev_id(ab, stats->pdev_id);
+@@ -8537,10 +8538,16 @@ static int ath12k_wmi_tlv_rssi_chain_par
+ 		return -EPROTO;
+ 	}
+ 
++	/* Firmware reports every vdev of the pdev, including AP vdevs that
++	 * have no peer at their own BSSID. Skip those entries rather than
++	 * failing the whole event.
++	 */
+ 	arvif = ath12k_mac_get_arvif(ar, vdev_id);
+ 	if (!arvif) {
+-		ath12k_warn(ab, "not found vif for vdev id %d\n", vdev_id);
+-		return -EPROTO;
++		ath12k_dbg(ab, ATH12K_DBG_WMI,
++			   "not found vif for vdev id %d in rssi chain\n",
++			   vdev_id);
++		return 0;
+ 	}
+ 
+ 	ath12k_dbg(ab, ATH12K_DBG_WMI,
+@@ -8550,10 +8557,10 @@ static int ath12k_wmi_tlv_rssi_chain_par
+ 	guard(spinlock_bh)(&ab->base_lock);
+ 	arsta = ath12k_link_sta_find_by_addr(ab, arvif->bssid);
+ 	if (!arsta) {
+-		ath12k_warn(ab,
+-			    "not found link sta with bssid %pM for rssi chain\n",
+-			    arvif->bssid);
+-		return -EPROTO;
++		ath12k_dbg(ab, ATH12K_DBG_WMI,
++			   "not found link sta with bssid %pM for rssi chain\n",
++			   arvif->bssid);
++		return 0;
+ 	}
+ 
+ 	BUILD_BUG_ON(ARRAY_SIZE(arsta->chain_signal) >
+@@ -8562,8 +8569,6 @@ static int ath12k_wmi_tlv_rssi_chain_par
+ 	for (j = 0; j < ARRAY_SIZE(arsta->chain_signal); j++)
+ 		arsta->chain_signal[j] = le32_to_cpu(stats_rssi->rssi_avg_beacon[j]);
+ 
+-	stats->stats_id = WMI_REQUEST_RSSI_PER_CHAIN_STAT;
+-
+ 	return 0;
+ }
+ 
