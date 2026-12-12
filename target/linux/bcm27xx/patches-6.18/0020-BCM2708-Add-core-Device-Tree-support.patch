@@ -48592,7 +48592,7 @@ Signed-off-by: Phil Elwell <phil@raspberrypi.com>
  		gicv2: interrupt-controller@7fff9000 {
  			compatible = "arm,gic-400";
  			reg = <0x7fff9000 0x1000>,
-@@ -672,9 +617,14 @@
+@@ -670,9 +615,14 @@
  
  	hvs: hvs@107c580000 {
  		compatible = "brcm,bcm2712-hvs";
