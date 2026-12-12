@@ -71,11 +71,35 @@ Throughput measured between two units over a 2.5G trunk: **~1.8–1.9 Gbit/s**.
 
 ## Testing the stock 2.4 GHz board file
 
-The image uses 2.4 GHz board data that is known to work with this firmware. GL's
-own firmware loads another board file for this board (`bdwlan.b12`), which has
-not yet been tried with the ath12k firmware. That file is not in this tree,
-because its licence is not settled, but you can build the test copy from your
-own unit's firmware. Run steps 1 and 2 from the top of this tree on a Linux PC
+GL's firmware uses a different 2.4 GHz board file (`bdwlan.b12`). See
+[#128](https://github.com/perceival/openwrt-flint3/issues/128) for test results.
+Its licence is still unclear, so you'll need the copy from your own unit.
+
+If the router has `unsquashfs` with XZ support (`squashfs-tools-unsquashfs`),
+you can skip steps 1 and 2. Copy
+[`scripts/gl-be9300-test-board.sh`](scripts/gl-be9300-test-board.sh) to
+`/tmp` and run this on the router.
+
+```sh
+sh /tmp/gl-be9300-test-board.sh
+```
+
+It prints the path to a temporary `board-2.bin`. The script checks the hashes
+of both inputs and the result, and leaves Wi-Fi alone. For step 3, copy the
+file locally on the router. Replace `XXXXXX` with the suffix it printed.
+The file in `/tmp` disappears on reboot.
+
+```sh
+mkdir -p /lib/firmware/ath12k-test/ath12k/IPQ5332/hw1.0
+cp /tmp/be9300-bdf.XXXXXX/board-2.bin /lib/firmware/ath12k-test/ath12k/IPQ5332/hw1.0/
+```
+
+On a Linux PC you can also run `sh scripts/gl-be9300-test-board.sh wifi_fw.img`
+from the root of this tree after copying the partition in step 1. The script
+extracts just `bdwlan.b12` and builds `board-2.bin` without the encoder.
+Use the printed path in step 3.
+
+To build it by hand, run steps 1 and 2 from the top of this tree on a Linux PC
 with Python 3, git and squashfs-tools.
 
 1. Copy the unit's `0:WIFIFW` partition, which holds GL's Wi-Fi firmware, and
