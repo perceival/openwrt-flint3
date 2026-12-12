@@ -2112,6 +2112,16 @@ static int rtl837x_setup(struct dsa_switch *ds)
 	if (ret)
 		return rtl837x_to_errno(ret);
 
+	/* CPU frames are never learned, so a station on Wi-Fi would lose its
+	 * dynamic CPU-port entry after one ageing period while still active.
+	 * The bridge removes the entry when the station is gone.
+	 */
+	if (ds->assisted_learning_on_cpu_port) {
+		ret = rtk_l2_agingEnable_set(gsw->cpu_port, DISABLED);
+		if (ret)
+			return rtl837x_to_errno(ret);
+	}
+
 	ret = rtl837x_disable_hairpin(gsw);
 	if (ret)
 		return ret;
@@ -3306,6 +3316,40 @@ static void rtl837x_fdb_drop_dynamic(const unsigned char *addr, u32 ivl,
 	mutex_unlock(&rtl837x_ind_lock);
 }
 
+/* With assisted learning, the CPU-port entries are mostly stations on Wi-Fi.
+ * They are written as dynamic entries, so that the switch moves one to a
+ * user port as soon as the station sends from there, even if the bridge never
+ * sees that frame. CPU-port entries do not age (rtl837x_setup()).
+ */
+static bool rtl837x_fdb_movable(struct dsa_switch *ds, int port)
+{
+	struct rtk_gsw *gsw = ds->priv;
+
+	return port == gsw->cpu_port && ds->assisted_learning_on_cpu_port;
+}
+
+/* A delayed CPU delete must not remove a station learned on a cable.
+ * Do not issue a blind delete on read error. The caller treats NOTFOUND
+ * as success and retains the software record on all other errors.
+ * Callers hold rtl837x_ind_lock. Hardware can still learn independently.
+ */
+static int rtl837x_fdb_del_cpu(struct rtk_gsw *gsw, rtk_mac_t *mac,
+			       u32 ivl, u16 vid_fid)
+{
+	rtk_l2_ucastAddr_t cur = { 0 };
+	int ret;
+
+	cur.ivl = ivl;
+	cur.vid_fid = vid_fid;
+	ret = rtk_l2_addr_get(mac, &cur);
+	if (ret != RT_ERR_OK)
+		return ret;
+	if (cur.port != gsw->cpu_port)
+		return RT_ERR_OK;
+
+	return rtk_l2_addr_del(mac, &cur);
+}
+
 static int rtl837x_port_fdb_add(struct dsa_switch *ds, int port,
 				const unsigned char *addr, u16 vid,
 				struct dsa_db db)
@@ -3323,8 +3367,11 @@ static int rtl837x_port_fdb_add(struct dsa_switch *ds, int port,
 
 	ret = rtl837x_fdb_key(gsw, vid, db, &ivl, &vid_fid);
 
-	/* Host-bound unknown unicast is already flooded to the CPU port. */
-	if (gsw->chip_id == CHIP_RTL8372N && port == gsw->cpu_port) {
+	/* Limit CPU programming to native tags. Keep the stale-entry
+	 * cleanup with the VLAN tagger.
+	 */
+	if (rtl837x_fdb_movable(ds, port) &&
+	    gsw->tag_proto != DSA_TAG_PROTO_RTL8_4) {
 		if (!ret)
 			rtl837x_fdb_drop_dynamic(addr, ivl, vid_fid);
 		return 0;
@@ -3339,12 +3386,15 @@ static int rtl837x_port_fdb_add(struct dsa_switch *ds, int port,
 	l2.vid_fid = vid_fid;
 	l2.port = port;
 	l2.auth = 1;
-	l2.is_static = 1;
+	l2.is_static = !rtl837x_fdb_movable(ds, port);
 
 	if (port == gsw->cpu_port) {
 		new_host = kzalloc(sizeof(*new_host), GFP_KERNEL);
-		if (!new_host)
+		if (!new_host) {
+			if (rtl837x_fdb_movable(ds, port))
+				rtl837x_fdb_drop_dynamic(addr, ivl, vid_fid);
 			return -ENOMEM;
+		}
 	}
 
 	mutex_lock(&rtl837x_ind_lock);
@@ -3363,6 +3413,14 @@ static int rtl837x_port_fdb_add(struct dsa_switch *ds, int port,
 	}
 	mutex_unlock(&rtl837x_ind_lock);
 	kfree(new_host);
+
+	/* The CPU entry replaces a dynamic one left on a user port by a
+	 * station that moved to Wi-Fi. If it could not be written, still drop
+	 * the stale entry, so the traffic is flooded instead of lost.
+	 */
+	if (ret != RT_ERR_OK && rtl837x_fdb_movable(ds, port))
+		rtl837x_fdb_drop_dynamic(addr, ivl, vid_fid);
+
 	return rtl837x_to_errno(ret);
 }
 
@@ -3380,9 +3438,6 @@ static int rtl837x_port_fdb_del(struct dsa_switch *ds, int port,
 
 	if (!rtl837x_valid_port(gsw, port))
 		return -EINVAL;
-
-	if (gsw->chip_id == CHIP_RTL8372N && port == gsw->cpu_port)
-		return 0;
 
 	ret = rtl837x_fdb_key(gsw, vid, db, &ivl, &vid_fid);
 	if (ret)
@@ -3404,6 +3459,9 @@ static int rtl837x_port_fdb_del(struct dsa_switch *ds, int port,
 	if (port == gsw->cpu_port &&
 	    rtl837x_host_fdb_key_used(gsw, host, addr, ivl, vid_fid)) {
 		ret = RT_ERR_OK;
+	} else if (rtl837x_fdb_movable(ds, port)) {
+		/* A host learned under the VLAN tagger has no CPU record. */
+		ret = host ? rtl837x_fdb_del_cpu(gsw, &mac, ivl, vid_fid) : RT_ERR_OK;
 	} else {
 		l2.ivl = ivl;
 		l2.vid_fid = vid_fid;
@@ -3681,7 +3739,9 @@ int rtl837x_dsa_register(struct rtk_gsw *gsw)
 	ds->configure_vlan_while_not_filtering = true;
 	ds->untag_bridge_pvid = true;
 	ds->fdb_isolation = true;
-	/* Pass Wi-Fi-learned addresses to port_fdb_add(). */
+	/* Pass Wi-Fi-learned addresses to port_fdb_add(). With native tags
+	 * it directs traffic to the CPU instead of flooding every user port.
+	 */
 	ds->assisted_learning_on_cpu_port = gsw->chip_id == CHIP_RTL8372N;
 	ds->max_num_bridges = DSA_TAG_8021Q_MAX_NUM_BRIDGES;
 	ds->ageing_time_min = 14000;
