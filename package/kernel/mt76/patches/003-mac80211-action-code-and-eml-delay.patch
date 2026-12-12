@@ -1,0 +1,66 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] mt76: adapt action frames and EML delay masks to mac80211 7.2
+
+Backport the remaining mt76 hunks from OpenWrt bf44cb5fb0f5.
+The two discovery helper changes are already in 001 and 002.
+
+Link: https://github.com/openwrt/openwrt/commit/bf44cb5fb0f510b89e7a651e650dbf71062441d9
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -422,10 +422,10 @@ mt76_connac2_mac_write_txwi_80211(struct
+ 	u32 val;
+ 
+ 	if (ieee80211_is_action(fc) &&
+-	    skb->len >= IEEE80211_MIN_ACTION_SIZE + 1 &&
++	    skb->len >= IEEE80211_MIN_ACTION_SIZE(addba_req.capab) &&
+ 	    mgmt->u.action.category == WLAN_CATEGORY_BACK &&
+-	    mgmt->u.action.u.addba_req.action_code == WLAN_ACTION_ADDBA_REQ) {
+-		u16 capab = le16_to_cpu(mgmt->u.action.u.addba_req.capab);
++	    mgmt->u.action.action_code == WLAN_ACTION_ADDBA_REQ) {
++		u16 capab = le16_to_cpu(mgmt->u.action.addba_req.capab);
+ 
+ 		txwi[5] |= cpu_to_le32(MT_TXD5_ADD_BA);
+ 		tid = (capab >> 2) & IEEE80211_QOS_CTL_TID_MASK;
+--- a/mt7925/mac.c
++++ b/mt7925/mac.c
+@@ -673,9 +673,9 @@ mt7925_mac_write_txwi_80211(struct mt76_
+ 	u32 val;
+ 
+ 	if (ieee80211_is_action(fc) &&
+-	    skb->len >= IEEE80211_MIN_ACTION_SIZE + 1 &&
++	    skb->len >= IEEE80211_MIN_ACTION_SIZE(action_code) &&
+ 	    mgmt->u.action.category == WLAN_CATEGORY_BACK &&
+-	    mgmt->u.action.u.addba_req.action_code == WLAN_ACTION_ADDBA_REQ)
++	    mgmt->u.action.action_code == WLAN_ACTION_ADDBA_REQ)
+ 		tid = MT_TX_ADDBA;
+ 	else if (ieee80211_is_mgmt(hdr->frame_control))
+ 		tid = MT_TX_NORMAL;
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -764,9 +764,9 @@ mt7996_mac_write_txwi_80211(struct mt799
+ 	u32 val;
+ 
+ 	if (ieee80211_is_action(fc) &&
+-	    skb->len >= IEEE80211_MIN_ACTION_SIZE + 1 &&
++	    skb->len >= IEEE80211_MIN_ACTION_SIZE(action_code) &&
+ 	    mgmt->u.action.category == WLAN_CATEGORY_BACK &&
+-	    mgmt->u.action.u.addba_req.action_code == WLAN_ACTION_ADDBA_REQ) {
++	    mgmt->u.action.action_code == WLAN_ACTION_ADDBA_REQ) {
+ 		if (is_mt7990(&dev->mt76))
+ 			txwi[6] |= cpu_to_le32(FIELD_PREP(MT_TXD6_TID_ADDBA, tid));
+ 		else
+--- a/mt7925/mcu.c
++++ b/mt7925/mcu.c
+@@ -1955,8 +1955,8 @@ mt7925_mcu_sta_eht_mld_tlv(struct sk_buf
+ 
+ 	eml_cap = (vif->cfg.eml_cap & (IEEE80211_EML_CAP_EMLSR_SUPP |
+ 				       IEEE80211_EML_CAP_TRANSITION_TIMEOUT)) |
+-		  (ext_capa->eml_capabilities & (IEEE80211_EML_CAP_EMLSR_PADDING_DELAY |
+-						IEEE80211_EML_CAP_EMLSR_TRANSITION_DELAY));
++		  (ext_capa->eml_capabilities & (IEEE80211_EML_CAP_EML_PADDING_DELAY |
++						IEEE80211_EML_CAP_EML_TRANSITION_DELAY));
+ 
+ 	if (eml_cap & IEEE80211_EML_CAP_EMLSR_SUPP) {
+ 		eht_mld->eml_cap[0] = u16_get_bits(eml_cap, GENMASK(7, 0));
