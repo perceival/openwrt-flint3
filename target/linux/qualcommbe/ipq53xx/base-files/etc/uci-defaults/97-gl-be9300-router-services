@@ -1,0 +1,37 @@
+#!/bin/sh
+. /lib/functions.sh
+
+[ "$(board_name)" = "gl.inet,gl-be9300" ] || exit 0
+
+# These are the archives checked by preinit and removed by S95done.
+# Leave the owner's service choices alone on a keep-settings upgrade.
+[ -f /sysupgrade.tgz ] && exit 0
+[ -f /tmp/sysupgrade.tar ] && exit 0
+
+# config_generate enables the BusyBox NTP client even with chrony installed.
+if [ -x /etc/init.d/chronyd ] && /etc/init.d/chronyd enabled &&
+   [ -x /etc/init.d/sysntpd ] &&
+   [ "$(uci -q get system.ntp.enabled)" = 1 ] &&
+   [ "$(uci -q get system.ntp.enable_server)" = 0 ] &&
+   [ "$(uci -q get system.ntp.server)" = "0.openwrt.pool.ntp.org 1.openwrt.pool.ntp.org 2.openwrt.pool.ntp.org 3.openwrt.pool.ntp.org" ]; then
+	uci -q set system.ntp.enabled=0
+fi
+
+# The package's sample VLAN doesn't exist on a stock Flint 3. Check UCI
+# too, since netifd may not have brought up a configured VLAN yet.
+if [ -x /etc/init.d/mdns-repeater ] &&
+   [ "$(uci -q get mdns_repeater.main.interface)" = "br-lan eth0.2" ] &&
+   [ ! -e /sys/class/net/eth0.2 ] &&
+   network="$(uci -q show network)"; then
+	if ! printf '%s\n' "$network" | grep -Eq "(^|[[:space:]'])eth0[.]2([[:space:]']|$)"; then
+		/etc/init.d/mdns-repeater disable
+	fi
+fi
+
+# Allow a larger conntrack dump without changing the system socket limit.
+if [ "$(uci -q get 'nlbwmon.@nlbwmon[0].netlink_buffer_size')" = 524288 ] &&
+   [ "$(cat /proc/sys/net/core/rmem_max)" -ge 1048576 ]; then
+	uci -q set 'nlbwmon.@nlbwmon[0].netlink_buffer_size=1048576'
+fi
+
+exit 0
