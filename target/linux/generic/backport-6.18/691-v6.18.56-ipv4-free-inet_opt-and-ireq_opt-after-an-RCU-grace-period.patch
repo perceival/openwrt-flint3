@@ -59,8 +59,6 @@ Signed-off-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
  net/ipv4/tcp_ipv4.c | 2 +-
  2 files changed, 2 insertions(+), 2 deletions(-)
 
-diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c
-index 4f105a0d0cfc5..fbde60bf52a2b 100644
 --- a/net/ipv4/af_inet.c
 +++ b/net/ipv4/af_inet.c
 @@ -156,7 +156,7 @@ void inet_sock_destruct(struct sock *sk)
@@ -72,11 +70,9 @@ index 4f105a0d0cfc5..fbde60bf52a2b 100644
  	dst_release(rcu_dereference_protected(sk->sk_dst_cache, 1));
  	dst_release(rcu_dereference_protected(sk->sk_rx_dst, 1));
  	psp_sk_assoc_free(sk);
-diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
-index caefe3db53a97..042183a0076ec 100644
 --- a/net/ipv4/tcp_ipv4.c
 +++ b/net/ipv4/tcp_ipv4.c
-@@ -1235,7 +1235,7 @@ static int tcp_v4_send_synack(const struct sock *sk, struct dst_entry *dst,
+@@ -1235,7 +1235,7 @@ static int tcp_v4_send_synack(const stru
   */
  static void tcp_v4_reqsk_destructor(struct request_sock *req)
  {
@@ -85,6 +81,3 @@ index caefe3db53a97..042183a0076ec 100644
  }
  
  #ifdef CONFIG_TCP_MD5SIG
--- 
-cgit 1.3.1-korg
-
