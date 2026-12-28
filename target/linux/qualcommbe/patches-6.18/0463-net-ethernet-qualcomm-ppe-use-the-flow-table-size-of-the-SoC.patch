@@ -1,0 +1,113 @@
+From: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:00:00 +0900
+Subject: [PATCH] net: ethernet: qualcomm: ppe: use the flow table size of the
+ SoC
+
+PPE_IN_FLOW_TBL_ENTRIES is 2048, which is right for the IPQ5332. The
+IPQ9574 family has 4096 slots though. On those you get the "beyond table
+size" warning for indexes that are perfectly fine (3704 on an IPQ9570),
+and "flow table full" shows half the real size.
+
+Use the right size for the SoC in both messages. The driver already keeps
+its state for the whole 12-bit index, so what gets offloaded doesn't
+change.
+
+Reported-by: looong-cat
+Link: https://github.com/perceival/openwrt-flint3/pull/138
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
+@@ -32,6 +32,20 @@
+  */
+ static u32 ppe_flow_cmd_id;
+ 
++/**
++ * ppe_flow_tbl_entries() - Get the size of the flow table.
++ * @ppe_dev: PPE device.
++ *
++ * 4096 slots on the IPQ9574 family, 2048 on the IPQ5332.
++ *
++ * Return: Number of IPv4-sized slots in the table.
++ */
++u32 ppe_flow_tbl_entries(const struct ppe_device *ppe_dev)
++{
++	return ppe_is_ipq5332(ppe_dev) ? PPE_IN_FLOW_TBL_ENTRIES_IPQ5332 :
++					 PPE_IN_FLOW_TBL_ENTRIES;
++}
++
+ /* Trigger the given flow table operation and wait for hardware to
+  * complete it. *index is the entry index to operate on for
+  * PPE_FLOW_OP_MODE_INDEX (input); for PPE_FLOW_OP_MODE_HASH it is
+@@ -41,7 +55,7 @@
+ 				 enum ppe_flow_tbl_op_type op_type,
+ 				 enum ppe_flow_op_mode mode, u32 *index)
+ {
+-	u32 val, rslt, cmd_id;
++	u32 val, rslt, cmd_id, entries;
+ 	int ret;
+ 
+ 	cmd_id = ppe_flow_cmd_id++ & FIELD_MAX(PPE_IN_FLOW_TBL_OP_CMD_ID);
+@@ -82,14 +96,15 @@
+ 
+ 	*index = FIELD_GET(PPE_IN_FLOW_TBL_OP_RSLT_ENTRY_INDEX, rslt);
+ 
+-	/* The result field is 12 bits wide but the MPPE table only has
+-	 * PPE_IN_FLOW_TBL_ENTRIES slots. Report it rather than fail: the
+-	 * op has already taken effect, and callers size their per-index
+-	 * state by the field width, so the index stays usable.
++	/* The result field is 12 bits wide but the MPPE table has fewer
++	 * slots. Just warn about an index past the end: the op already went
++	 * through, and callers size their per-index state by the field
++	 * width, so the index is still usable.
+ 	 */
+-	if (*index >= PPE_IN_FLOW_TBL_ENTRIES)
++	entries = ppe_flow_tbl_entries(ppe_dev);
++	if (*index >= entries)
+ 		dev_warn_once(ppe_dev->dev, "flow table op returned index %u beyond table size %u\n",
+-			      *index, PPE_IN_FLOW_TBL_ENTRIES);
++			      *index, entries);
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.h
+@@ -23,7 +23,7 @@
+ #define PPE_FLOW_TBL_IPV6_ENTRY_WORDS		9
+ #define PPE_FLOW_TBL_MAX_ENTRY_WORDS		PPE_FLOW_TBL_IPV6_ENTRY_WORDS
+ 
+-/* The table is laid out in IPv4-sized slots (PPE_IN_FLOW_TBL_ENTRIES of
++/* The table is laid out in IPv4-sized slots (ppe_flow_tbl_entries() of
+  * them); an IPv6 entry is twice the size and takes two consecutive ones.
+  * The vendor SDK addresses the per-slot hit counters with the very index
+  * an IPv6 add returns, so the index is taken to be in slot units for
+@@ -48,6 +48,7 @@
+ int ppe_flow_counter_get(struct ppe_device *ppe_dev, u32 index,
+ 			 u64 *packets, u64 *bytes);
+ int ppe_flow_counter_clear(struct ppe_device *ppe_dev, u32 index);
++u32 ppe_flow_tbl_entries(const struct ppe_device *ppe_dev);
+ int ppe_flow_entry_add(struct ppe_device *ppe_dev, enum ppe_flow_op_mode mode,
+ 			const u32 *entry, unsigned int num_words, u32 *index);
+ int ppe_flow_entry_del(struct ppe_device *ppe_dev, u32 index);
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -909,7 +909,7 @@
+ 		if (priv->flow_owner[i])
+ 			used++;
+ 	pr_info("ppe_offload: flow table full: no free slot in the flow's hash bucket (%u of %u slots in use), flows hashing there stay in software\n",
+-		used, PPE_IN_FLOW_TBL_ENTRIES);
++		used, ppe_flow_tbl_entries(priv->ppe_dev));
+ }
+ 
+ static u64 ppe_offload_counter_delta(u64 now, u64 prev, u64 mask);
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+@@ -1151,7 +1151,8 @@
+  * IPQ807x (HPPE) "#else" ones. On APPE, 0x2004bc (the HPPE host op
+  * address) is FLOW_CTRL1 instead.
+  */
+-#define PPE_IN_FLOW_TBL_ENTRIES			2048
++#define PPE_IN_FLOW_TBL_ENTRIES			4096
++#define PPE_IN_FLOW_TBL_ENTRIES_IPQ5332		2048
+ 
+ /* Per-flow hit counters, indexed by the flow table entry index.
+  *

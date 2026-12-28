@@ -1,0 +1,475 @@
+From: looong-cat
+Subject: [PATCH] net: ethernet: qualcomm: ppe: flush flows on last block release
+
+The last callback for a flowtable can disappear before the core sends
+DESTROY. Track entries per block and drain only the affected list on
+the final callback release. Share cleanup with normal destroy, forget
+and device teardown.
+
+Adapted for OpenWrt Flint 3 PR #129 at 746e5cd57a by CoolFreeze23.
+Keep 0457 retry semantics on forget and 0461 reference retention when
+a hardware delete fails on final release. This base has no PPPoE
+egress pool. Incremental port removal and a hardware aging fallback
+are outside this change.
+
+Original patch by looong-cat (0907, "SBE1V1K firmware recipe"):
+https://gist.github.com/looong-cat/342669daa9e22c51f21001e49978f4e3/c184182d4f0073367d2eb40c0c77f2a2b30fa4fb
+Link: https://github.com/perceival/openwrt-flint3/issues/115
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -219,9 +219,12 @@
+  * struct ppe_offload_priv::flow_owner), and its later destroy must
+  * then skip deleting @flow_index, since by then it names a different,
+  * live flow's hardware entry, not this one's.
++ *
++ * @block_node: Link on the installing block's list of flows.
+  */
+ struct ppe_offload_flow_entry {
+ 	struct rhash_head node;
++	struct list_head block_node;
+ 	unsigned long cookie;
+ 	u32 flow_index;
+ 	/* Slots of the flow table the entry takes from @flow_index on:
+@@ -281,6 +284,19 @@ struct ppe_offload_flow_entry {
+ 	unsigned int move_count;
+ };
+ 
++/* A flowtable unbinds its hooks before destroying flows. After the
++ * last callback has gone, no DESTROY can reach this driver. Group
++ * callbacks by flow_block and drain that block on its last release.
++ * Count callbacks, not binds, since a callback may itself be shared.
++ * Both the count and the flow list are protected by priv->lock.
++ */
++struct ppe_offload_block {
++	struct list_head list;
++	struct flow_block *block;
++	struct list_head flows;
++	unsigned int users;
++};
++
+ static const struct rhashtable_params ppe_offload_flow_ht_params = {
+ 	.head_offset = offsetof(struct ppe_offload_flow_entry, node),
+ 	.key_offset = offsetof(struct ppe_offload_flow_entry, cookie),
+@@ -329,6 +345,7 @@ static const struct rhashtable_params pp
+  * @fdb_nb: The switchdev notifier that feeds it.
+  * @fdb_moves: Move work items queued and not yet done, see
+  * PPE_OFFLOAD_FDB_MOVES_MAX.
++ * @blocks: Bound blocks and their tracked flows, protected by @lock.
+  */
+ struct ppe_offload_priv {
+ 	struct ppe_device *ppe_dev;
+@@ -351,6 +368,7 @@ struct ppe_offload_priv {
+ 	struct workqueue_struct *fdb_wq;
+ 	struct notifier_block fdb_nb;
+ 	atomic_t fdb_moves;
++	struct list_head blocks;
+ };
+ 
+ static LIST_HEAD(ppe_offload_block_cb_list);
+@@ -903,7 +921,7 @@ static int ppe_offload_flow_forget(struc
+  * entries. Those are kept, references and all, rather than released: the
+  * pools would hand them to other flows, and the old entry would then
+  * apply its translation to their contents. They leak until the driver is
+- * unloaded. Called under priv->lock.
++ * unloaded. Called under priv->lock or at teardown.
+  */
+ static void ppe_offload_flow_index_kept(u32 flow_index)
+ {
+@@ -955,6 +973,7 @@ static bool ppe_offload_flow_stale(struc
+ 
+ static int ppe_offload_flow_replace(struct net_device *netdev,
+ 				     struct ppe_offload_priv *priv,
++				     struct ppe_offload_block *block,
+ 				     struct flow_cls_offload *cls)
+ {
+ 	struct ppe_offload_l4_ports l4 = {};
+@@ -1692,6 +1711,7 @@ static int ppe_offload_flow_replace(stru
+ 		goto free_entry;
+ 	}
+ 
++	list_add_tail(&entry->block_node, &block->flows);
+ 	entry->lastused = jiffies;
+ 	ppe_offload_flow_own(priv, entry);
+ 
+@@ -1778,19 +1798,13 @@ unlock:
+ 	return ret;
+ }
+ 
+-static int ppe_offload_flow_destroy(struct ppe_offload_priv *priv, struct flow_cls_offload *cls)
++/* Called after removing the cookie, under priv->lock or at teardown.
++ * Forget clears flow_valid after a successful hardware delete. A
++ * superseded slot also has flow_valid clear and belongs to a later flow.
++ */
++static void ppe_offload_flow_release(struct ppe_offload_priv *priv,
++				     struct ppe_offload_flow_entry *entry)
+ {
+-	struct ppe_offload_flow_entry *entry;
+-
+-	mutex_lock(&priv->lock);
+-
+-	entry = rhashtable_lookup_fast(&priv->flow_table, &cls->cookie, ppe_offload_flow_ht_params);
+-	if (!entry) {
+-		mutex_unlock(&priv->lock);
+-		return -ENOENT;
+-	}
+-
+-	rhashtable_remove_fast(&priv->flow_table, &entry->node, ppe_offload_flow_ht_params);
+ 	if (entry->dsa_fixed) {
+ 		spin_lock_bh(&priv->dsa_fixed_lock);
+ 		hash_del(&entry->dsa_fixed_hnode);
+@@ -1805,17 +1819,33 @@ static int ppe_offload_flow_destroy(stru
+ 	if (entry->flow_valid && ppe_flow_entry_del(priv->ppe_dev, entry->flow_index)) {
+ 		/* See ppe_offload_flow_index_kept(). */
+ 		ppe_offload_flow_index_kept(entry->flow_index);
+-		goto unlock;
++		goto unlink;
+ 	}
+ 	ppe_host_pool_deref(priv->ppe_dev, &priv->host_pool, entry->host_index);
+ 	ppe_nexthop_pool_deref(priv->ppe_dev, &priv->nexthop_pool, entry->nexthop_index);
+ 	if (entry->pub_ip_valid)
+ 		ppe_pub_ip_pool_deref(priv->ppe_dev, &priv->pub_ip_pool, entry->pub_ip_index);
+ 
+-unlock:
+-	mutex_unlock(&priv->lock);
+-
++unlink:
++	list_del(&entry->block_node);
+ 	kfree(entry);
++}
++
++static int ppe_offload_flow_destroy(struct ppe_offload_priv *priv, struct flow_cls_offload *cls)
++{
++	struct ppe_offload_flow_entry *entry;
++
++	mutex_lock(&priv->lock);
++
++	entry = rhashtable_lookup_fast(&priv->flow_table, &cls->cookie, ppe_offload_flow_ht_params);
++	if (!entry) {
++		mutex_unlock(&priv->lock);
++		return -ENOENT;
++	}
++
++	rhashtable_remove_fast(&priv->flow_table, &entry->node, ppe_offload_flow_ht_params);
++	ppe_offload_flow_release(priv, entry);
++	mutex_unlock(&priv->lock);
+ 
+ 	return 0;
+ }
+@@ -1848,17 +1878,7 @@ static int ppe_offload_flow_forget(struc
+ 	}
+ 
+ 	rhashtable_remove_fast(&priv->flow_table, &entry->node, ppe_offload_flow_ht_params);
+-	if (entry->dsa_fixed) {
+-		spin_lock_bh(&priv->dsa_fixed_lock);
+-		hash_del(&entry->dsa_fixed_hnode);
+-		spin_unlock_bh(&priv->dsa_fixed_lock);
+-	}
+-	ppe_offload_flow_disown(priv, entry);
+-	ppe_host_pool_deref(priv->ppe_dev, &priv->host_pool, entry->host_index);
+-	ppe_nexthop_pool_deref(priv->ppe_dev, &priv->nexthop_pool, entry->nexthop_index);
+-	if (entry->pub_ip_valid)
+-		ppe_pub_ip_pool_deref(priv->ppe_dev, &priv->pub_ip_pool, entry->pub_ip_index);
+-	kfree(entry);
++	ppe_offload_flow_release(priv, entry);
+ 
+ 	return 0;
+ }
+@@ -2305,6 +2325,7 @@ static int ppe_offload_flow_stats(struct
+ }
+ 
+ static int ppe_offload_flow_cmd(struct net_device *netdev, struct ppe_offload_priv *priv,
++				 struct ppe_offload_block *block,
+ 				 struct flow_cls_offload *cls)
+ {
+ 	/* cls->cookie is a kernel heap address; printing it would defeat the
+@@ -2315,7 +2336,7 @@ static int ppe_offload_flow_cmd(struct n
+ 
+ 	switch (cls->command) {
+ 	case FLOW_CLS_REPLACE:
+-		return ppe_offload_flow_replace(netdev, priv, cls);
++		return ppe_offload_flow_replace(netdev, priv, block, cls);
+ 	case FLOW_CLS_DESTROY:
+ 		return ppe_offload_flow_destroy(priv, cls);
+ 	case FLOW_CLS_STATS:
+@@ -2325,11 +2346,85 @@ static int ppe_offload_flow_cmd(struct n
+ 	}
+ }
+ 
++/* Count one more of our callbacks on @fb, tracking the block from the
++ * first. Return: the tracking, or NULL when it could not be allocated.
++ */
++static struct ppe_offload_block *ppe_offload_block_get(struct ppe_offload_priv *priv,
++						       struct flow_block *fb)
++{
++	struct ppe_offload_block *block;
++
++	mutex_lock(&priv->lock);
++	list_for_each_entry(block, &priv->blocks, list) {
++		if (block->block == fb) {
++			block->users++;
++			goto out;
++		}
++	}
++
++	block = kzalloc(sizeof(*block), GFP_KERNEL);
++	if (block) {
++		block->block = fb;
++		INIT_LIST_HEAD(&block->flows);
++		block->users = 1;
++		list_add_tail(&block->list, &priv->blocks);
++	}
++out:
++	mutex_unlock(&priv->lock);
++	return block;
++}
++
++/* The core serializes callback removal with the flowtable's own
++ * commands. priv->lock also covers other blocks and the FDB worker.
++ * A failed bind drops its reference here too.
++ */
++static void ppe_offload_block_put(struct ppe_offload_priv *priv,
++				  struct ppe_offload_block *block)
++{
++	struct ppe_offload_flow_entry *entry, *tmp;
++	unsigned int n = 0;
++
++	mutex_lock(&priv->lock);
++	if (--block->users) {
++		mutex_unlock(&priv->lock);
++		return;
++	}
++
++	list_for_each_entry_safe(entry, tmp, &block->flows, block_node) {
++		rhashtable_remove_fast(&priv->flow_table, &entry->node,
++				       ppe_offload_flow_ht_params);
++		ppe_offload_flow_release(priv, entry);
++		n++;
++	}
++	list_del(&block->list);
++	mutex_unlock(&priv->lock);
++
++	kfree(block);
++
++	if (n)
++		pr_info_ratelimited("ppe_offload: block released, %u flows untracked\n", n);
++}
++
++/* cb_priv of a direct (.ndo_setup_tc) block callback. */
++struct ppe_offload_block_cb_priv {
++	struct net_device *netdev;
++	struct ppe_offload_priv *priv;
++	struct ppe_offload_block *block;
++};
++
++static void ppe_offload_block_cb_release(void *cb_priv)
++{
++	struct ppe_offload_block_cb_priv *cb = cb_priv;
++
++	ppe_offload_block_put(cb->priv, cb->block);
++	kfree(cb);
++}
++
+ static int ppe_offload_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
+ 					  void *cb_priv)
+ {
+-	struct net_device *netdev = cb_priv;
+-	struct edma_port_priv *port_priv;
++	struct ppe_offload_block_cb_priv *cb = cb_priv;
++	struct net_device *netdev = cb->netdev;
+ 
+ 	if (!tc_can_offload(netdev))
+ 		return -EOPNOTSUPP;
+@@ -2337,12 +2432,9 @@ static int ppe_offload_setup_tc_block_cb
+ 	if (!edma_port_is_edma_netdev(netdev))
+ 		return -EOPNOTSUPP;
+ 
+-	port_priv = netdev_priv(netdev);
+-
+ 	switch (type) {
+ 	case TC_SETUP_CLSFLOWER:
+-		return ppe_offload_flow_cmd(netdev, port_priv->ppe_port->ppe_dev->offload,
+-					     type_data);
++		return ppe_offload_flow_cmd(netdev, cb->priv, cb->block, type_data);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -2351,6 +2443,9 @@ static int ppe_offload_setup_tc_block_cb
+ static int ppe_offload_setup_tc_block(struct net_device *netdev,
+ 				       struct flow_block_offload *f)
+ {
++	struct ppe_offload_block_cb_priv *cb;
++	struct edma_port_priv *port_priv;
++	struct ppe_offload_priv *priv;
+ 	struct flow_block_cb *block_cb;
+ 
+ 	pr_debug("ppe_offload: setup_tc_block netdev=%s binder_type=%d command=%d\n",
+@@ -2359,6 +2454,9 @@ static int ppe_offload_setup_tc_block(st
+ 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+ 		return -EOPNOTSUPP;
+ 
++	if (!f->block)
++		return -EOPNOTSUPP;
++
+ 	switch (f->command) {
+ 	case FLOW_BLOCK_BIND:
+ 		block_cb = flow_block_cb_lookup(f->block, ppe_offload_setup_tc_block_cb,
+@@ -2368,11 +2466,29 @@ static int ppe_offload_setup_tc_block(st
+ 			return 0;
+ 		}
+ 
++		port_priv = netdev_priv(netdev);
++		priv = port_priv->ppe_port->ppe_dev->offload;
++		if (!priv)
++			return -EOPNOTSUPP;
++
++		cb = kzalloc(sizeof(*cb), GFP_KERNEL);
++		if (!cb)
++			return -ENOMEM;
++		cb->netdev = netdev;
++		cb->priv = priv;
++		cb->block = ppe_offload_block_get(priv, f->block);
++		if (!cb->block) {
++			kfree(cb);
++			return -ENOMEM;
++		}
++
+ 		block_cb = flow_block_cb_alloc(ppe_offload_setup_tc_block_cb, netdev,
+-						netdev, NULL);
++						cb, ppe_offload_block_cb_release);
+ 		if (IS_ERR(block_cb)) {
+ 			pr_info_ratelimited("ppe_offload: flow_block_cb_alloc failed: %ld\n",
+ 					    PTR_ERR(block_cb));
++			ppe_offload_block_put(priv, cb->block);
++			kfree(cb);
+ 			return PTR_ERR(block_cb);
+ 		}
+ 
+@@ -2438,6 +2554,7 @@ struct ppe_offload_indr_priv {
+ 	struct list_head list;
+ 	struct net_device *netdev;
+ 	struct ppe_offload_priv *priv;
++	struct ppe_offload_block *block;
+ };
+ 
+ static LIST_HEAD(ppe_offload_indr_priv_list);
+@@ -2460,17 +2577,22 @@ static int ppe_offload_indr_setup_block_
+ 
+ 	switch (type) {
+ 	case TC_SETUP_CLSFLOWER:
+-		return ppe_offload_flow_cmd(indr_priv->netdev, indr_priv->priv, type_data);
++		return ppe_offload_flow_cmd(indr_priv->netdev, indr_priv->priv,
++					     indr_priv->block, type_data);
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+ }
+ 
++/* The release of an indirect block callback, also the cleanup identity
++ * ppe_offload_destroy() hands flow_indr_dev_unregister().
++ */
+ static void ppe_offload_indr_block_unbind(void *cb_priv)
+ {
+ 	struct ppe_offload_indr_priv *indr_priv = cb_priv;
+ 
+ 	list_del(&indr_priv->list);
++	ppe_offload_block_put(indr_priv->priv, indr_priv->block);
+ 	kfree(indr_priv);
+ }
+ 
+@@ -2480,6 +2602,7 @@ static int ppe_offload_indr_setup_tc_blo
+ 					    void (*cleanup)(struct flow_block_cb *block_cb))
+ {
+ 	struct ppe_offload_indr_priv *indr_priv;
++	struct flow_block *fb = f->block;
+ 	struct flow_block_cb *block_cb;
+ 
+ 	if (!netif_is_bridge_master(netdev) && !is_vlan_dev(netdev))
+@@ -2493,12 +2616,29 @@ static int ppe_offload_indr_setup_tc_blo
+ 		if (ppe_offload_indr_priv_lookup(netdev))
+ 			return -EEXIST;
+ 
++		/* existing_qdiscs_register() replays TC_SETUP_BLOCK with
++		 * f->block unset. cls_api passes the owning tcf_block as
++		 * data. Use the same key as a normal bind, even on replay.
++		 */
++		if (!fb) {
++			struct tcf_block *tcf = data;
++
++			if (!tcf)
++				return -EOPNOTSUPP;
++			fb = &tcf->flow_block;
++		}
++
+ 		indr_priv = kzalloc(sizeof(*indr_priv), GFP_KERNEL);
+ 		if (!indr_priv)
+ 			return -ENOMEM;
+ 
+ 		indr_priv->netdev = netdev;
+ 		indr_priv->priv = priv;
++		indr_priv->block = ppe_offload_block_get(priv, fb);
++		if (!indr_priv->block) {
++			kfree(indr_priv);
++			return -ENOMEM;
++		}
+ 		list_add(&indr_priv->list, &ppe_offload_indr_priv_list);
+ 
+ 		block_cb = flow_indr_block_cb_alloc(ppe_offload_indr_setup_block_cb, indr_priv,
+@@ -2506,6 +2646,7 @@ static int ppe_offload_indr_setup_tc_blo
+ 						     f, netdev, sch, data, priv, cleanup);
+ 		if (IS_ERR(block_cb)) {
+ 			list_del(&indr_priv->list);
++			ppe_offload_block_put(priv, indr_priv->block);
+ 			kfree(indr_priv);
+ 			return PTR_ERR(block_cb);
+ 		}
+@@ -2983,6 +3124,7 @@ int ppe_offload_init(struct ppe_device *
+ 	ppe_host_pool_init(&priv->host_pool);
+ 	ppe_nexthop_pool_init(&priv->nexthop_pool);
+ 	ppe_pub_ip_pool_init(&priv->pub_ip_pool);
++	INIT_LIST_HEAD(&priv->blocks);
+ 	mutex_init(&priv->lock);
+ 
+ 	priv->flow_owner = devm_kcalloc(ppe_dev->dev, PPE_OFFLOAD_FLOW_TBL_ENTRIES,
+@@ -3050,16 +3192,7 @@ static void ppe_offload_flow_free_fn(voi
+ 	struct ppe_offload_flow_entry *entry = ptr;
+ 	struct ppe_offload_priv *priv = arg;
+ 
+-	if (entry->dsa_fixed)
+-		hash_del(&entry->dsa_fixed_hnode);
+-	ppe_offload_flow_disown(priv, entry);
+-	if (entry->flow_valid)
+-		ppe_flow_entry_del(priv->ppe_dev, entry->flow_index);
+-	ppe_host_pool_deref(priv->ppe_dev, &priv->host_pool, entry->host_index);
+-	ppe_nexthop_pool_deref(priv->ppe_dev, &priv->nexthop_pool, entry->nexthop_index);
+-	if (entry->pub_ip_valid)
+-		ppe_pub_ip_pool_deref(priv->ppe_dev, &priv->pub_ip_pool, entry->pub_ip_index);
+-	kfree(entry);
++	ppe_offload_flow_release(priv, entry);
+ }
+ 
+ /**
+@@ -3069,6 +3202,7 @@ static void ppe_offload_flow_free_fn(voi
+ void ppe_offload_destroy(struct ppe_device *ppe_dev)
+ {
+ 	struct ppe_offload_priv *priv = ppe_dev->offload;
++	struct ppe_offload_block *block, *tmp;
+ 
+ 	if (!priv)
+ 		return;
+@@ -3083,6 +3217,15 @@ void ppe_offload_destroy(struct ppe_devi
+ 	 * be zeroed underneath those still-programmed entries.
+ 	 */
+ 	rhashtable_free_and_destroy(&priv->flow_table, ppe_offload_flow_free_fn, priv);
++	/* The indirect callbacks were released above, and the direct ones
++	 * went with the netdevices edma_destroy() unregistered (or were never
++	 * bound, on a failed probe), so nothing is left on any block here;
++	 * free whatever tracking remains all the same.
++	 */
++	list_for_each_entry_safe(block, tmp, &priv->blocks, list) {
++		list_del(&block->list);
++		kfree(block);
++	}
+ 	ppe_pub_ip_pool_destroy(ppe_dev, &priv->pub_ip_pool);
+ 	ppe_nexthop_pool_destroy(ppe_dev, &priv->nexthop_pool);
+ 	ppe_host_pool_destroy(ppe_dev, &priv->host_pool);
