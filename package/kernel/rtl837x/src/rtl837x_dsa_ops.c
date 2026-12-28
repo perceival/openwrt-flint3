@@ -3316,8 +3316,8 @@ static void rtl837x_fdb_drop_dynamic(const unsigned char *addr, u32 ivl,
 	mutex_unlock(&rtl837x_ind_lock);
 }
 
-/* With assisted learning, the CPU-port entries are mostly stations on Wi-Fi.
- * They are written as dynamic entries, so that the switch moves one to a
+/* With assisted learning, most CPU-port entries are stations on Wi-Fi. Those
+ * are written as dynamic entries, so that the switch moves one to a
  * user port as soon as the station sends from there, even if the bridge never
  * sees that frame. CPU-port entries do not age (rtl837x_setup()).
  */
@@ -3326,6 +3326,41 @@ static bool rtl837x_fdb_movable(struct dsa_switch *ds, int port)
 	struct rtk_gsw *gsw = ds->priv;
 
 	return port == gsw->cpu_port && ds->assisted_learning_on_cpu_port;
+}
+
+static int rtl837x_dev_has_addr(struct net_device *dev,
+				struct netdev_nested_priv *priv)
+{
+	return ether_addr_equal(dev->dev_addr, priv->data);
+}
+
+/* The router's own addresses come in through port_fdb_add() just like wifi
+ * clients, but they never move to a user port. If they were dynamic, one frame
+ * from a cable with the router's address would be enough to pull its traffic
+ * over to that port.
+ *
+ * For a bridge that's its own address, the ones of its ports and of anything
+ * on top of it, like a VLAN interface with its own MAC. Standalone ports only
+ * have local addresses.
+ */
+static bool rtl837x_fdb_addr_is_local(const struct dsa_db *db,
+				      const unsigned char *addr)
+{
+	struct netdev_nested_priv priv = { .data = (void *)addr };
+	struct net_device *br;
+	bool local;
+
+	if (db->type != DSA_DB_BRIDGE)
+		return true;
+
+	br = db->bridge.dev;
+	rcu_read_lock();
+	local = ether_addr_equal(br->dev_addr, addr) ||
+		netdev_walk_all_lower_dev_rcu(br, rtl837x_dev_has_addr, &priv) ||
+		netdev_walk_all_upper_dev_rcu(br, rtl837x_dev_has_addr, &priv);
+	rcu_read_unlock();
+
+	return local;
 }
 
 /* A delayed CPU delete must not remove a station learned on a cable.
@@ -3386,7 +3421,8 @@ static int rtl837x_port_fdb_add(struct dsa_switch *ds, int port,
 	l2.vid_fid = vid_fid;
 	l2.port = port;
 	l2.auth = 1;
-	l2.is_static = !rtl837x_fdb_movable(ds, port);
+	l2.is_static = !rtl837x_fdb_movable(ds, port) ||
+		       rtl837x_fdb_addr_is_local(&db, addr);
 
 	if (port == gsw->cpu_port) {
 		new_host = kzalloc(sizeof(*new_host), GFP_KERNEL);
@@ -3398,7 +3434,9 @@ static int rtl837x_port_fdb_add(struct dsa_switch *ds, int port,
 	}
 
 	mutex_lock(&rtl837x_ind_lock);
-	if (new_host && rtl837x_host_fdb_key_used(gsw, NULL, addr, ivl, vid_fid))
+	/* A static entry still has to replace a dynamic one */
+	if (new_host && !l2.is_static &&
+	    rtl837x_host_fdb_key_used(gsw, NULL, addr, ivl, vid_fid))
 		ret = RT_ERR_OK;
 	else
 		ret = rtk_l2_addr_add(&mac, &l2);
