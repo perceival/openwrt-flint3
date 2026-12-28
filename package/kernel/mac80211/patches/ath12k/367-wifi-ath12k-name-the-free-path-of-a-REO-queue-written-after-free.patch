@@ -1,0 +1,110 @@
+From: r33bnet <114589704+r33bnet@users.noreply.github.com>
+Subject: [PATCH] wifi: ath12k: name the free path of a REO queue written after free
+
+The reoq_debug quarantine (345) reports a REO queue descriptor that the
+hardware wrote after it was freed, but it always dumped the first 256
+bytes and did not say which path freed it. On a GL-BE9300 the QCN9274
+wrote at offset 256 and beyond (the MPDU link pointers of the second
+extension descriptor), so the dump showed only untouched poison.
+
+Record the caller of ath12k_dp_rx_tid_cleanup() and its caller, and the
+descriptor size, when a descriptor enters the quarantine. On release,
+report how many bytes changed and where, the free path, and dump the
+changed range instead of the head. Drop the WARN_ON_ONCE(), whose
+backtrace was the release path rather than the free.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -382,6 +382,9 @@
+ 	void *vaddr;
+ 	dma_addr_t paddr;
+ 	unsigned long ts;
++	/* who freed it: the caller of ath12k_dp_rx_tid_cleanup() and its caller */
++	unsigned long freed_by[2];
++	u32 size;
+ };
+ 
+ static struct kmem_cache *ath12k_reoq_cache;
+@@ -438,7 +441,7 @@
+ 				      struct ath12k_reoq_quarantine *q)
+ {
+ 	u8 *p = q->vaddr;
+-	int i;
++	int i, j = 0;
+ 
+ 	/* Invalidates the CPU cache, so the check below reads DRAM. */
+ 	dma_unmap_single(ab->dev, q->paddr, ATH12K_REOQ_OBJ_SIZE,
+@@ -449,12 +452,24 @@
+ 			break;
+ 
+ 	if (i < ATH12K_REOQ_OBJ_SIZE) {
++		int last, n = 0, start, len;
++
++		for (last = i; last < ATH12K_REOQ_OBJ_SIZE; last++)
++			if (p[last] != ATH12K_REOQ_POISON) {
++				n++;
++				j = last;
++			}
++		last = j;
++
+ 		dev_err(ab->dev,
+-			"REO queue descriptor %pad written after free (within %u ms, first byte at %d)\n",
+-			&q->paddr, jiffies_to_msecs(jiffies - q->ts), i);
++			"REO queue descriptor %pad (size %u) written after free (within %u ms): %d byte(s) changed in [%d, %d], freed by %pS <- %pS\n",
++			&q->paddr, q->size, jiffies_to_msecs(jiffies - q->ts),
++			n, i, last, (void *)q->freed_by[0], (void *)q->freed_by[1]);
++		/* Dump the changed range (at most 512 bytes), not the head. */
++		start = round_down(i, 16);
++		len = min(round_up(last + 1, 16) - start, 512);
+ 		print_hex_dump(KERN_ERR, "reoq: ", DUMP_PREFIX_OFFSET, 16, 4,
+-			       p, 256, false);
+-		WARN_ON_ONCE(1);
++			       p + start, len, false);
+ 	}
+ 
+ 	kmem_cache_free(ath12k_reoq_cache, q->vaddr);
+@@ -465,7 +480,9 @@
+  * cleaned up or removed (ath12k_dp_rx_reoq_quarantine_flush()), so it cannot
+  * outlive the device or its DMA mapping.
+  */
+-static void ath12k_dp_rx_reoq_quarantine(struct ath12k_base *ab, void *vaddr)
++static void ath12k_dp_rx_reoq_quarantine(struct ath12k_base *ab, void *vaddr,
++					 u32 size, unsigned long caller0,
++					 unsigned long caller1)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+ 	struct ath12k_reoq_quarantine *q, *tmp;
+@@ -487,6 +504,9 @@
+ 	if (q) {
+ 		q->vaddr = vaddr;
+ 		q->ts = jiffies;
++		q->size = size;
++		q->freed_by[0] = caller0;
++		q->freed_by[1] = caller1;
+ 	} else {
+ 		kmem_cache_free(ath12k_reoq_cache, vaddr);
+ 	}
+@@ -526,14 +546,18 @@
+ }
+ EXPORT_SYMBOL(ath12k_dp_rx_reoq_quarantine_flush);
+ 
+-static void ath12k_dp_rx_tid_cleanup(struct ath12k_base *ab,
+-				     struct ath12k_reoq_buf *tid_qbuf)
++/* noinline: the quarantine records who called it, to name the free path. */
++static noinline void ath12k_dp_rx_tid_cleanup(struct ath12k_base *ab,
++					      struct ath12k_reoq_buf *tid_qbuf)
+ {
+ 	if (tid_qbuf->vaddr) {
+ 		dma_unmap_single(ab->dev, tid_qbuf->paddr_aligned,
+ 				 tid_qbuf->size, DMA_BIDIRECTIONAL);
+ 		if (ath12k_reoq_cache)
+-			ath12k_dp_rx_reoq_quarantine(ab, tid_qbuf->vaddr);
++			ath12k_dp_rx_reoq_quarantine(ab, tid_qbuf->vaddr,
++						     tid_qbuf->size,
++						     (unsigned long)__builtin_return_address(0),
++						     (unsigned long)__builtin_return_address(1));
+ 		else
+ 			kfree(tid_qbuf->vaddr);
+ 		tid_qbuf->vaddr = NULL;
