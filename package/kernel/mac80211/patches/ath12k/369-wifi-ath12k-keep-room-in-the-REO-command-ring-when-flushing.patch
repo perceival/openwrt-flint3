@@ -1,0 +1,63 @@
+From: CoolFreeze23 <34906576+CoolFreeze23@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:00:00 +0900
+Subject: [PATCH] wifi: ath12k: keep room in the REO command ring when flushing
+ queue descriptors
+
+With patch 368, flushing a deleted QoS queue takes 12 entries in the REO
+command ring instead of 1. The ring has 256, so when a bunch of clients
+leave at once the flushes can fill it up. A flush that doesn't fit gets
+retried later. The commands that set up the queues of a joining client
+don't, and if one of those fails, setting the client's key fails too.
+
+So only flush when 64 entries stay free, and leave it for a later retry
+otherwise. 64 is enough for the 17 queues of three clients joining at
+once. ath12k_wifi7 needs ath12k_hal_srng_src_num_free() for this, so
+export it.
+---
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -71,6 +71,10 @@
+ 
+ #define ATH12K_DP_RX_REO_DESC_FREE_THRES  64
+ #define ATH12K_DP_RX_REO_DESC_FREE_TIMEOUT_MS 1000
++
++/* REO command ring entries to keep free when flushing descriptors */
++#define ATH12K_DP_REO_CMD_RING_RESERVE 64
++
+ /* warn (once a minute) when more REO queue descriptors than this are held
+  * for peers whose delete firmware has not confirmed: each QoS descriptor is
+  * a 2 KB allocation, so about 512 KB, the queues of about 15 peers
+--- a/drivers/net/wireless/ath/ath12k/hal.c
++++ b/drivers/net/wireless/ath/ath12k/hal.c
+@@ -390,6 +390,7 @@
+ 	else
+ 		return ((srng->ring_size - hp + tp) / srng->entry_size) - 1;
+ }
++EXPORT_SYMBOL(ath12k_hal_srng_src_num_free);
+ 
+ void *ath12k_hal_srng_src_next_peek(struct ath12k_base *ab,
+ 				    struct hal_srng *srng)
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -227,8 +227,21 @@
+ 	struct ath12k_hal_reo_cmd cmd = {};
+ 	u32 desc_sz = ath12k_wifi7_hal_reo_qdesc_size(0, HAL_DESC_REO_NON_QOS_TID);
+ 	u32 offset = rx_tid->qbuf.size;
++	struct hal_srng *cmd_ring;
++	int num_free;
+ 	int ret;
+ 
++	/* If there's no room, the caller keeps the descriptor and tries again
++	 * later. The commands for a joining client don't get a second try, so
++	 * don't let the flushes fill up the ring.
++	 */
++	cmd_ring = &ab->hal.srng_list[ath12k_ab_to_dp(ab)->reo_cmd_ring.ring_id];
++	spin_lock_bh(&cmd_ring->lock);
++	num_free = ath12k_hal_srng_src_num_free(ab, cmd_ring, true);
++	spin_unlock_bh(&cmd_ring->lock);
++	if (num_free < (int)(offset / desc_sz) + ATH12K_DP_REO_CMD_RING_RESERVE)
++		return -ENOBUFS;
++
+ 	/* Flush every 128-byte block of the queue descriptor from the REO
+ 	 * cache, last first, before the flush of the base below whose status
+ 	 * frees it. On IPQ5332 and QCN9274 (WLAN.WBE.1.6) the 1 KB descriptor
