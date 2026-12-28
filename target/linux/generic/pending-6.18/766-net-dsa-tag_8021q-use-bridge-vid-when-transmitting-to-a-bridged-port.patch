@@ -55,7 +55,7 @@ Signed-off-by: Kamil Bienkiewicz <perceivalpercy@gmail.com>
  
  #include "tag.h"
  #include "tag_8021q.h"
-@@ -13,17 +14,40 @@
+@@ -13,17 +14,40 @@ vsc73xx_xmit(struct sk_buff *skb, struct
  {
  	struct dsa_port *dp = dsa_user_to_port(netdev);
  	u16 queue_mapping = skb_get_queue_mapping(skb);

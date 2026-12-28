@@ -42,7 +42,7 @@ Signed-off-by: Jonas Jelonek <jelonek.jonas@gmail.com>
 
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -21667,6 +21667,13 @@ S:	Maintained
+@@ -21688,6 +21688,13 @@ S:	Maintained
  F:	include/sound/rt*.h
  F:	sound/soc/codecs/rt*
  
