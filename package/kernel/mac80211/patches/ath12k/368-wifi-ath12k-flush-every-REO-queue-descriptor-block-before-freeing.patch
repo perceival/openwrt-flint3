@@ -1,0 +1,66 @@
+From: r33bnet <114589704+r33bnet@users.noreply.github.com>
+Subject: [PATCH] wifi: ath12k: flush every REO queue descriptor block before freeing it
+
+ath12k frees a deleted TID's REO queue descriptor when a single
+HAL_REO_CMD_FLUSH_CACHE of its base address completes, using
+HAL_REO_CMD_FLG_FLUSH_QUEUE_1K_DESC for QoS TIDs instead of the earlier
+flush of each 128-byte block.
+
+On a GL-BE9300 (IPQ5332 AHB + QCN9274 PCIe, WLAN.WBE.1.6-01270 and
+-01243) the reoq_debug quarantine caught the REO writing into such
+freed descriptors 37 times over 15 Wi-Fi down/up cycles with traffic,
+on both devices. Every one was freed by ath12k_dp_reo_cmd_free() after
+a successful flush, within a second of the teardown, and written up
+to 95 s later. The writes were always whole 128-byte extension blocks
+(128, 640 or 1280 bytes from offset 256 on) and never the base block:
+the REO cache writing back dirty extension blocks that the 1 KB flush
+did not cover. Without the quarantine such a write lands in kmalloc-2k
+and was seen to crash the kernel in __kmalloc().
+
+Flush each 128-byte block of the descriptor, last first, before the
+flush of the base whose status frees it. If a block cannot be queued,
+return the error without sending the final flush; the caller keeps the
+descriptor and retries.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -225,8 +225,37 @@
+ 				    struct ath12k_dp_rx_tid_rxq *rx_tid)
+ {
+ 	struct ath12k_hal_reo_cmd cmd = {};
++	u32 desc_sz = ath12k_wifi7_hal_reo_qdesc_size(0, HAL_DESC_REO_NON_QOS_TID);
++	u32 offset = rx_tid->qbuf.size;
+ 	int ret;
+ 
++	/* Flush every 128-byte block of the queue descriptor from the REO
++	 * cache, last first, before the flush of the base below whose status
++	 * frees it. On IPQ5332 and QCN9274 (WLAN.WBE.1.6) the 1 KB descriptor
++	 * flush alone leaves extension blocks dirty in the REO cache: they
++	 * were seen written back into the freed descriptor up to 95 s later,
++	 * 128 bytes at a time and never the base block.
++	 *
++	 * If a block cannot be queued, send nothing that frees the descriptor
++	 * and report the error: the caller keeps it on its list and retries.
++	 */
++	while (offset > desc_sz) {
++		offset -= desc_sz;
++		memset(&cmd, 0, sizeof(cmd));
++		cmd.addr_lo = lower_32_bits(rx_tid->qbuf.paddr_aligned + offset);
++		cmd.addr_hi = upper_32_bits(rx_tid->qbuf.paddr_aligned + offset);
++		ret = ath12k_wifi7_dp_reo_cmd_send(ab, rx_tid,
++						   HAL_REO_CMD_FLUSH_CACHE,
++						   &cmd, NULL);
++		if (ret) {
++			ath12k_dbg(ab, ATH12K_DBG_DP_RX,
++				   "failed to flush rx tid %d desc block at %u: %d, retrying later\n",
++				   rx_tid->tid, offset, ret);
++			return ret;
++		}
++	}
++
++	memset(&cmd, 0, sizeof(cmd));
+ 	cmd.addr_lo = lower_32_bits(rx_tid->qbuf.paddr_aligned);
+ 	cmd.addr_hi = upper_32_bits(rx_tid->qbuf.paddr_aligned);
+ 	/* HAL_REO_CMD_FLG_FLUSH_FWD_ALL_MPDUS - all pending MPDUs
